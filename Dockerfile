@@ -4,6 +4,10 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
+# Throwaway DATABASE_URL: the db module throws at import time if the variable
+# is missing, and the build container has no .env. The runtime stage gets the
+# real one from the host (Render env vars); pools connect lazily, never at build.
+ENV DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build
 RUN npm run build
 
 # ---- Runtime stage ----
