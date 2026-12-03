@@ -64,6 +64,8 @@ function resolveTool(vendoredName: string, envVar: string, pathName: string): st
 
 const YT_DLP = resolveTool("yt-dlp", "YTDLP_PATH", "yt-dlp");
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /** Point yt-dlp at the vendored ffmpeg/ffprobe when present. */
 function ffmpegLocationArgs(): string[] {
   if (fs.existsSync(path.join(TOOL_DIR, "ffmpeg"))) {
@@ -100,6 +102,28 @@ export function cookiesFile(): string | null {
 }
 
 /**
+ * PO-token provider wiring — the cookie-free fix for datacenter-IP bot checks.
+ * Priority:
+ *   1. POT_SERVER_URL — an external/sidecar provider (e.g. a separate Render
+ *      service: "youtube-pot-provider:4416" or its public URL).
+ *   2. BGUTIL_SERVER_HOME — the local server that pot-server.ts auto-starts on
+ *      boot (the Docker image bakes it in at /opt/bgutil/server).
+ * Returns the base URL for the bgutil yt-dlp plugin, or null when no provider
+ * is configured (the plugin, if installed, then auto-discovers a server on
+ * 127.0.0.1:4416 by itself).
+ */
+function potBaseUrl(): string | null {
+  const external = process.env.POT_SERVER_URL?.trim();
+  if (external) {
+    return external.includes("://") ? external.replace(/\/+$/, "") : `http://${external}`;
+  }
+  if (process.env.BGUTIL_SERVER_HOME?.trim()) {
+    return `http://127.0.0.1:${process.env.BGUTIL_PORT?.trim() || "4416"}`;
+  }
+  return null;
+}
+
+/**
  * Player-client fallback chain, tried in order by yt-dlp when a specific
  * chain is requested. `undefined` = let yt-dlp use its own tuned defaults
  * (richest format lists on clean IPs).
@@ -108,6 +132,13 @@ function baseArgs(clientChain?: string): string[] {
   // `--js-runtimes node` lets yt-dlp solve YouTube's JS challenges (required by
   // recent yt-dlp releases; a Next.js server always has Node available).
   const args = ["--no-playlist", "--no-warnings", "--js-runtimes", "node", ...ffmpegLocationArgs()];
+  // Point the bgutil plugin (pip: bgutil-ytdlp-pot-provider) at the PO-token
+  // server. Covers custom ports and remote providers; harmless when the
+  // plugin isn't installed.
+  const pot = potBaseUrl();
+  if (pot) {
+    args.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${pot}`);
+  }
   // By default we let yt-dlp pick its tuned player-client chain (richest format
   // lists). Operators on heavily bot-checked IPs can force a specific chain,
   // e.g. YTDLP_PLAYER_CLIENTS="tv,mweb,android_vr".
@@ -125,8 +156,8 @@ function baseArgs(clientChain?: string): string[] {
 
 function friendlyError(message: string): string {
   const m = message.toLowerCase();
-  if (m.includes("sign in to confirm") || m.includes("not a bot")) {
-    return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). Try again later, or fix it for good: set YTDLP_COOKIES in the host's environment to cookies.txt content exported from a THROWAWAY logged-in account, or set YTDLP_PROXY to a residential proxy.";
+  if (m.includes("sign in to confirm") || m.includes("not a bot") || m.includes("login_required")) {
+    return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). TubeFetch has already retried with alternate player clients and proof-of-origin tokens; these challenges usually clear on their own within minutes, so try again shortly. If it persists for hours: redeploy in a different Render region (fresh egress IP), or see DEPLOYMENT.md §3 for last-resort options.";
   }
   if (m.includes("video unavailable")) {
     return "This video is unavailable (private, deleted, or region-blocked).";
@@ -234,6 +265,21 @@ function runYtdlp(
   });
 }
 
+/** Log the engine version + POT provider once at boot — makes stale yt-dlp deploys obvious in Render logs. */
+let versionLogged = false;
+export async function logYtdlpVersion(): Promise<void> {
+  if (versionLogged) return;
+  versionLogged = true;
+  try {
+    const { stdout, code } = await runYtdlp(["--version"], { timeoutMs: 20_000 });
+    console.log(
+      `[ytdlp] engine: ${code === 0 ? stdout.trim() : "version check failed"} | POT provider: ${potBaseUrl() ?? "none configured"}`
+    );
+  } catch {
+    /* best-effort */
+  }
+}
+
 function cleanError(stderr: string): string {
   const lines = stderr
     .split("\n")
@@ -253,7 +299,20 @@ export async function fetchVideoInfo(rawUrl: string): Promise<VideoInfo> {
   if (cached && Date.now() - cached.ts < INFO_TTL_MS) return cached.data;
 
   const url = `https://www.youtube.com/watch?v=${videoId}`;
-  const { stdout, stderr, code } = await runYtdlp([...baseArgs(process.env.YTDLP_PLAYER_CLIENTS), "-J", url], { timeoutMs: 60_000 });
+  // Bot checks on datacenter IPs are often transient — retry with an alternate
+  // player client (same idea as executeJob's fallback chain) before giving up,
+  // so the UI doesn't die at the "fetching info" step. An operator-forced
+  // client chain disables rotation (single attempt, as configured).
+  const infoChain: (string | undefined)[] = process.env.YTDLP_PLAYER_CLIENTS ? [undefined] : [undefined, "android_vr"];
+  let stdout = "";
+  let stderr = "";
+  let code: number | null = null;
+  for (let attempt = 0; attempt < infoChain.length; attempt++) {
+    if (attempt > 0) await sleep(3_000 * attempt);
+    ({ stdout, stderr, code } = await runYtdlp([...baseArgs(infoChain[attempt]), "-J", url], { timeoutMs: 45_000 }));
+    if (code === 0) break;
+    if (!RETRYABLE_BLOCK_RE.test(stderr)) break; // non-block errors won't improve on retry
+  }
   if (code !== 0) {
     throw new Error(friendlyError(cleanError(stderr)) || "Could not fetch video information.");
   }
@@ -462,7 +521,9 @@ function executeJob(job: DownloadJob, dir: string, attempt = 0): void {
         } catch {
           /* dir should exist */
         }
-        executeJob(job, dir, attempt + 1);
+        // Brief pause before the retry: challenges are often rate-window based
+        // and hammering the same IP instantly tends to prolong them.
+        setTimeout(() => executeJob(job, dir, attempt + 1), 4_000);
         return;
       }
       const raw = cleanError(stderrBuf);

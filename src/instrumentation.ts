@@ -18,6 +18,11 @@ export async function register(): Promise<void> {
     console.error("[instrumentation] POT server start failed:", err instanceof Error ? err.message : err)
   );
 
+  const { logYtdlpVersion } = await import("./lib/ytdlp");
+  await logYtdlpVersion().catch((err) =>
+    console.error("[instrumentation] yt-dlp version check failed:", err instanceof Error ? err.message : err)
+  );
+
   const { ensureTunnel } = await import("./lib/public-tunnel");
   await ensureTunnel().catch((err) =>
     console.error("[instrumentation] Public tunnel start failed:", err instanceof Error ? err.message : err)
