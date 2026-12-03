@@ -183,7 +183,7 @@ account cookies) cost money or effort, which defeats "free."
 | --- | --- | --- |
 | `DATABASE_URL` | — | **Required.** PostgreSQL connection string |
 | `YTDLP_PATH` | `yt-dlp` | Path to the yt-dlp binary |
-| `YTDLP_COOKIES` | — | Netscape `cookies.txt` for login-walled videos |
+| `YTDLP_COOKIES` | — | Netscape `cookies.txt` **path or raw text** (raw works on hosts without writable mounts, e.g. Render free) |
 | `YTDLP_PROXY` | — | Proxy URL (residential proxies beat bot-checks) |
 | `YTDLP_PLAYER_CLIENTS` | yt-dlp defaults | Force a client chain, e.g. `tv,mweb,android_vr` |
 | `BGUTIL_SERVER_HOME` | — | bgutil POT server dir; auto-started on boot |

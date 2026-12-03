@@ -65,6 +65,26 @@ created automatically, zero maintenance beyond keeping yt-dlp fresh.
 | "YouTube is challenging requests" error | Render's IP is a datacenter IP — YouTube bot-checks those | Retry later (often clears); or set `YTDLP_COOKIES` / `YTDLP_PROXY` in Render → Environment (see DEPLOYMENT.md §4) |
 | 750 free instance-hours/month | Always-ON use ≈ 730 h — tight but spin-down works in your favor | Upgrade to Starter ($7/mo) if you ever need true always-on |
 
+## 🔒 If you see "YouTube is currently challenging requests from this server"
+
+Render's IPs are datacenter IPs, so YouTube bot-checks them sometimes. Fixes,
+in order:
+
+1. **Redeploy for a fresh IP** (free, 1 min): service → **Manual Deploy** →
+   *Deploy latest commit*. A new instance often gets a different egress IP —
+   some are already trusted. Also worth simply retrying at a different time
+   of day; flags rotate.
+2. **Cookies (free, reliable)**: use a **throwaway** Google account (never
+   your main one — YouTube can lock accounts used for automation), log in to
+   youtube.com in your browser, export cookies with an extension like
+   "Get cookies.txt LOCALLY", then in Render → **Environment** → add
+   `YTDLP_COOKIES` = **paste the entire cookies.txt content** (the app also
+   accepts a file path). Save → redeploys → downloads authenticate as a real
+   session.
+3. **Residential proxy (paid, bulletproof)**: Render → Environment →
+   `YTDLP_PROXY=http://user:pass@host:port` from any residential-proxy
+   provider.
+
 ## Updating later
 
 ```bash

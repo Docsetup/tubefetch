@@ -77,6 +77,29 @@ const MAX_JOBS = 60;
 const INFO_TTL_MS = 10 * 60 * 1000;
 
 /**
+ * Resolves YouTube cookies for yt-dlp. `YTDLP_COOKIES` accepts EITHER:
+ *   - a path to a Netscape-format cookies.txt file, or
+ *   - the raw cookies.txt CONTENT pasted directly into the env var
+ *     (for hosts without writable/persistent mounts, e.g. Render free tier).
+ * Raw content is materialized once into a 0600 temp file and reused.
+ */
+let cachedCookiesPath: string | null = null;
+export function cookiesFile(): string | null {
+  const raw = process.env.YTDLP_COOKIES?.trim();
+  if (!raw) return null;
+  if (fs.existsSync(raw)) return raw; // looks like a path to an existing file
+  if (cachedCookiesPath && fs.existsSync(cachedCookiesPath)) return cachedCookiesPath;
+  try {
+    const p = path.join(os.tmpdir(), "tubefetch-cookies.txt");
+    fs.writeFileSync(p, raw.endsWith("\n") ? raw : `${raw}\n`, { mode: 0o600 });
+    cachedCookiesPath = p;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Player-client fallback chain, tried in order by yt-dlp when a specific
  * chain is requested. `undefined` = let yt-dlp use its own tuned defaults
  * (richest format lists on clean IPs).
@@ -93,8 +116,8 @@ function baseArgs(clientChain?: string): string[] {
     args.push("--extractor-args", `youtube:player_client=${playerClients}`);
   }
   // Optional operator-provided credentials / egress settings
-  const cookies = process.env.YTDLP_COOKIES;
-  if (cookies && fs.existsSync(cookies)) args.push("--cookies", cookies);
+  const cookies = cookiesFile();
+  if (cookies) args.push("--cookies", cookies);
   const proxy = process.env.YTDLP_PROXY;
   if (proxy) args.push("--proxy", proxy);
   return args;
@@ -103,7 +126,7 @@ function baseArgs(clientChain?: string): string[] {
 function friendlyError(message: string): string {
   const m = message.toLowerCase();
   if (m.includes("sign in to confirm") || m.includes("not a bot")) {
-    return "YouTube is currently challenging requests from this server (bot check). This is common for datacenter IPs — try again in a while, or configure YTDLP_COOKIES / a residential proxy on the server.";
+    return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). Try again later, or fix it for good: set YTDLP_COOKIES in the host's environment to cookies.txt content exported from a THROWAWAY logged-in account, or set YTDLP_PROXY to a residential proxy.";
   }
   if (m.includes("video unavailable")) {
     return "This video is unavailable (private, deleted, or region-blocked).";
