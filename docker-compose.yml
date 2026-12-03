@@ -1,0 +1,32 @@
+services:
+  web:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/app_db
+      # Set via ACCESS_KEY env when running deploy.sh (empty = no gate)
+      PUBLIC_ACCESS_KEY: ${PUBLIC_ACCESS_KEY:-}
+      # --- Optional YouTube unblocking (see DEPLOYMENT.md) ---
+      # YTDLP_COOKIES: /cookies/cookies.txt
+      # YTDLP_PROXY: http://user:pass@residential-proxy:port
+      # YTDLP_PLAYER_CLIENTS: tv,mweb,android_vr
+    # To use cookies: put cookies.txt next to this file and uncomment both lines
+    # volumes:
+    #   - ./cookies.txt:/cookies/cookies.txt:ro
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app_db
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  db-data:
