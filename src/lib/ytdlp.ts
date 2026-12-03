@@ -139,6 +139,15 @@ function baseArgs(clientChain?: string): string[] {
   if (pot) {
     args.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${pot}`);
   }
+  // Optional browser TLS-fingerprint impersonation (requires curl_cffi —
+  // baked into the Docker image). Set YTDLP_IMPERSONATE=chrome (or e.g.
+  // "chrome-131", "safari") to make yt-dlp ride a real browser's handshake;
+  // a free extra lever against fingerprint-based gating. Leave unset unless
+  // experimenting: it changes very little on clean IPs.
+  const impersonate = process.env.YTDLP_IMPERSONATE?.trim();
+  if (impersonate) {
+    args.push("--impersonate", impersonate);
+  }
   // By default we let yt-dlp pick its tuned player-client chain (richest format
   // lists). Operators on heavily bot-checked IPs can force a specific chain,
   // e.g. YTDLP_PLAYER_CLIENTS="tv,mweb,android_vr".

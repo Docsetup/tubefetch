@@ -34,10 +34,12 @@ ENV NODE_ENV=production
 # bgutil-ytdlp-pot-provider: yt-dlp plugin that fetches proof-of-origin (PO)
 # tokens from the local POT server below — the cookie-free fix for
 # datacenter-IP bot checks. Version pinned to match the potbuilder stage.
+# curl_cffi: enables yt-dlp's `--impersonate` (browser TLS-fingerprint riding),
+# used when YTDLP_IMPERSONATE is set.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg python3 python3-pip ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && pip3 install --no-cache-dir --break-system-packages yt-dlp bgutil-ytdlp-pot-provider==2.0.2
+ && pip3 install --no-cache-dir --break-system-packages yt-dlp bgutil-ytdlp-pot-provider==2.0.2 curl_cffi
 
 # The app auto-starts this server on boot (src/lib/pot-server.ts via
 # src/instrumentation.ts) and points yt-dlp at it (ytdlp.ts potBaseUrl()).
