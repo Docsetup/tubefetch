@@ -2,6 +2,14 @@
 # Deploy: Render Dashboard → New → Blueprint → connect Docsetup/tubefetch
 # You will be asked for DATABASE_URL (paste your Neon connection string).
 # PUBLIC_ACCESS_KEY is auto-generated (view it under Environment in the dashboard).
+#
+# YouTube bot checks on datacenter IPs are handled out of the box:
+#   • the Docker image bakes in a bgutil PO-token server (auto-started on boot)
+#     plus the matching yt-dlp plugin → proof-of-origin tokens, no cookies;
+#   • yt-dlp self-updates to the latest release at every container boot;
+#   • blocked requests are retried with different player clients.
+# If challenges persist anyway, see DEPLOYMENT.md §3 "datacenter-IP caveat"
+# (including how to run the token server as a separate service below).
 services:
   - type: web
     name: tubefetch
@@ -18,3 +26,21 @@ services:
         value: "0" # the app has a real URL on Render — no tunnel needed
       - key: NODE_ENV
         value: production
+      # Only needed when running the separate youtube-pot-provider service
+      # below INSTEAD of the in-image one (e.g. to save memory on free tier):
+      # - key: POT_SERVER_URL
+      #   fromService:
+      #     name: youtube-pot-provider
+      #     type: web
+      #     property: hostport
+
+  # Optional sidecar — uncomment ONLY if the built-in token server causes
+  # memory pressure on the free 512 MB instance, and set POT_SERVER_URL above.
+  # Region must match the tubefetch service. No healthCheckPath on purpose:
+  # bgutil answers GET / with 400, but Render's default TCP probe passes.
+  # - type: web
+  #   name: youtube-pot-provider
+  #   runtime: image
+  #   plan: free
+  #   region: oregon
+  #   image: brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno

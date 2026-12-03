@@ -34,9 +34,11 @@ Finished jobs are recorded in the `downloads` table.
 
 - Node.js ≥ 22
 - PostgreSQL (set `DATABASE_URL` in `.env`), then `npx drizzle-kit push`
-- `yt-dlp` on PATH (pip or standalone binary) — keep it updated (`yt-dlp -U`)
+- `yt-dlp` on PATH (pip or standalone binary) — keep it updated (`yt-dlp -U`);
+  the Docker image does this automatically at every boot
 - `ffmpeg` + `ffprobe` on PATH (for merging and MP3 conversion)
-- Optional: `bgutil-ytdlp-pot-provider` (see below)
+- The Docker image also bakes in the [bgutil PO-token provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)
+  server + the matching yt-dlp plugin (see "bot checks" below)
 
 ## Environment variables (all optional)
 
@@ -47,20 +49,28 @@ Finished jobs are recorded in the `downloads` table.
 | `YTDLP_COOKIES` | Path to a Netscape-format `cookies.txt` for login-walled videos |
 | `YTDLP_PROXY` | Proxy URL, e.g. a residential proxy — the most effective fix for bot checks |
 | `YTDLP_PLAYER_CLIENTS` | Force a player-client chain, e.g. `tv,mweb,android_vr` (default: yt-dlp's tuned chain) |
-| `BGUTIL_SERVER_HOME` | Dir containing the bgutil POT server `build/main.js`; auto-started on boot |
+| `BGUTIL_SERVER_HOME` | Dir containing the bgutil POT server `build/main.js`; auto-started on boot (baked into the Docker image) |
 | `BGUTIL_PORT` | POT server port (default `4416`) |
+| `POT_SERVER_URL` | Use an *external* PO-token server instead of the built-in one (bare `host:port` or URL) |
 
 ### YouTube bot checks on servers
 
 Datacenter IPs are frequently challenged by YouTube ("Sign in to confirm you're not a bot").
-In order of effectiveness:
+TubeFetch fights this automatically — **no cookies, no proxy**:
 
-1. Run from a residential IP, or set `YTDLP_PROXY` to a residential proxy.
-2. Provide `YTDLP_COOKIES` from a (preferably throwaway) logged-in account.
-3. Install the [bgutil PO-token provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider):
-   clone it, `cd server && npm ci && npx tsc`, `pip install bgutil-ytdlp-pot-provider`,
-   and set `BGUTIL_SERVER_HOME` — TubeFetch auto-starts the token server on boot.
-4. Keep `yt-dlp` up to date; client requirements change often.
+1. **Fresh yt-dlp everywhere.** The Docker image self-updates yt-dlp at every
+   boot; outdated extractors are the #1 cause of errors that look like IP bans.
+2. **Proof-of-origin (PO) tokens.** The image bakes in the
+   [bgutil PO-token provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)
+   (server + yt-dlp plugin); tokens are minted locally at boot — no Google
+   account involved. On bare-metal deploys, install it yourself and set
+   `BGUTIL_SERVER_HOME` (commands in DEPLOYMENT.md §3).
+3. **Automatic retries.** Blocked requests are retried with different player
+   clients (and metadata fetches too), with short backoff.
+
+If challenges still persist for hours: they usually rotate on their own —
+redeploy in a different Render region (fresh egress IP), or as last resorts
+use `YTDLP_COOKIES` (throwaway account) / `YTDLP_PROXY` (residential).
 
 ## Development
 

@@ -60,12 +60,12 @@ docker compose up -d --build
 # → http://localhost:3000  (web + PostgreSQL, schema auto-created)
 ```
 
-The image bakes in `ffmpeg` and `yt-dlp`, so nothing else is required.
-Keep `yt-dlp` fresh by rebuilding periodically (YouTube changes often):
-
-```bash
-docker compose build --no-cache web && docker compose up -d web
-```
+The image bakes in `ffmpeg`, `yt-dlp`, **and** the bgutil PO-token server
+(+ matching yt-dlp plugin), so the datacenter-IP bot-check defenses work
+out of the box — no cookies, no proxy. `yt-dlp` self-updates to the latest
+release at every container boot, so periodic rebuilds are no longer required
+(occasional `docker compose build --no-cache web && docker compose up -d web`
+never hurts).
 
 ---
 
@@ -81,22 +81,37 @@ Use the Dockerfile (most platforms support it directly):
 ### ⚠️ The datacenter-IP caveat
 
 YouTube bot-checks ("Sign in to confirm you're not a bot", HTTP 403 on
-streams) target **datacenter IPs** — VPS and PaaS included. Metadata and the
-UI work fine; actual stream downloads may be refused. In order of
-effectiveness:
+streams) target **datacenter IPs** — VPS and PaaS included. TubeFetch
+deploys its defenses automatically; no cookies or residential proxy needed:
 
-1. **Residential proxy** — `YTDLP_PROXY=http://user:pass@host:port`
-2. **Account cookies** — export `cookies.txt` (Netscape format) from a
-   *throwaway* logged-in account, mount it, set `YTDLP_COOKIES=/path/cookies.txt`
-3. **bgutil PO-token provider** — reduces challenges but does not by itself
-   bypass IP-based blocks:
+1. **Always-fresh yt-dlp.** The Docker image self-updates yt-dlp at every
+   boot (stale extractors often masquerade as IP blocks — they're the #1
+   cause). Bare-metal: `pip3 install -U yt-dlp` periodically or via cron.
+2. **PO-token provider (baked into the Docker image).** For bare-metal
+   deploys, install it manually — the app auto-starts the server on boot:
    ```bash
    git clone -b 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider
    cd bgutil-ytdlp-pot-provider/server && npm ci && npx tsc
-   pip3 install bgutil-ytdlp-pot-provider
-   BGUTIL_SERVER_HOME=/path/to/bgutil-ytdlp-pot-provider/server  # app auto-starts it
+   pip3 install bgutil-ytdlp-pot-provider==2.0.2   # version must match the server
+   BGUTIL_SERVER_HOME=/path/to/bgutil-ytdlp-pot-provider/server
    ```
-4. Just retry later — blocks from rate-limiting often clear after ~an hour.
+   Or run the provider as a separate service (e.g. a second free Render
+   service from image `brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno`,
+   same region) and set `POT_SERVER_URL` in TubeFetch.
+3. **Automatic retries.** Blocked requests are retried with different player
+   clients and short backoff; rate-limit-style blocks usually clear within
+   ~an hour on their own.
+
+If challenges persist for *hours*, IP reputation is the remaining wall:
+
+4. **Change region / recreate the service.** On Render, move Oregon → Ohio →
+   Frankfurt (or delete & recreate the service): a fresh egress IP range is
+   often not flagged. Retest after each change.
+5. Last resorts (the only *guaranteed* fixes for a hard-flagged IP):
+   - **Residential proxy** — `YTDLP_PROXY=http://user:pass@host:port`
+   - **Account cookies** — export `cookies.txt` (Netscape format) from a
+     *throwaway* logged-in account; set `YTDLP_COOKIES=/path/cookies.txt`
+     (raw cookie text also works — useful on hosts without writable mounts)
 
 ### Why not Vercel / Netlify / Cloudflare Pages?
 
@@ -186,8 +201,9 @@ account cookies) cost money or effort, which defeats "free."
 | `YTDLP_COOKIES` | — | Netscape `cookies.txt` **path or raw text** (raw works on hosts without writable mounts, e.g. Render free) |
 | `YTDLP_PROXY` | — | Proxy URL (residential proxies beat bot-checks) |
 | `YTDLP_PLAYER_CLIENTS` | yt-dlp defaults | Force a client chain, e.g. `tv,mweb,android_vr` |
-| `BGUTIL_SERVER_HOME` | — | bgutil POT server dir; auto-started on boot |
+| `BGUTIL_SERVER_HOME` | baked in (`/opt/bgutil/server`) | bgutil POT server dir; auto-started on boot |
 | `BGUTIL_PORT` | `4416` | POT server port |
+| `POT_SERVER_URL` | — | External PO-token server (bare `host:port` or URL); wins over the built-in one |
 
 ## 6. Troubleshooting
 
@@ -196,7 +212,7 @@ account cookies) cost money or effort, which defeats "free."
 | "Failed to start yt-dlp … ENOENT" | yt-dlp not installed or not on PATH |
 | "YouTube is currently challenging requests…" | datacenter-IP bot check — see §3 |
 | Merge/conversion errors | ffmpeg missing or outdated |
-| Downloads stop working after weeks | update yt-dlp (`pip3 install -U yt-dlp`) |
+| Downloads stop working after weeks | usually self-heals: Docker boots self-update yt-dlp (check Render logs for the `[ytdlp] engine:` line). Bare metal: `pip3 install -U yt-dlp` |
 | Blank history after deploy | check `DATABASE_URL`; table is auto-created on boot |
 ## 7. Ephemeral/sandbox hosting notes (this project's dev sandbox)
 
