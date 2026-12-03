@@ -6,7 +6,7 @@ import type { HistoryItem } from "@/components/HistoryList";
 
 export const dynamic = "force-dynamic";
 
-async function getInitialHistory(): Promise<HistoryItem[]> {
+async function getInitialHistory(): Promise<{ rows: HistoryItem[]; dbUp: boolean }> {
   try {
     const rows = await db
       .select({
@@ -25,14 +25,14 @@ async function getInitialHistory(): Promise<HistoryItem[]> {
       .from(downloads)
       .orderBy(desc(downloads.createdAt))
       .limit(8);
-    return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+    return { rows: rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() })), dbUp: true };
   } catch {
-    return [];
+    return { rows: [], dbUp: false };
   }
 }
 
 export default async function HomePage() {
-  const initialHistory = await getInitialHistory();
+  const { rows: initialHistory, dbUp } = await getInitialHistory();
 
   return (
     <main className="relative min-h-screen overflow-hidden bg-[#08080d] text-zinc-100">
@@ -63,6 +63,20 @@ export default async function HomePage() {
             Powered by yt-dlp + ffmpeg
           </span>
         </header>
+
+        {!dbUp && (
+          <div className="mt-6 flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-200">
+            <svg className="mt-0.5 shrink-0" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+              <path d="M12 9v4M12 17h.01" />
+            </svg>
+            <span>
+              <strong>Database not connected.</strong> Downloads still work, but history is unavailable.
+              Set a valid <code className="font-mono">DATABASE_URL</code> environment variable on the host
+              and redeploy.
+            </span>
+          </div>
+        )}
 
         {/* Hero */}
         <section className="mt-14 text-center sm:mt-20">
