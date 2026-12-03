@@ -1,0 +1,20 @@
+# Render Blueprint — TubeFetch
+# Deploy: Render Dashboard → New → Blueprint → connect Docsetup/tubefetch
+# You will be asked for DATABASE_URL (paste your Neon connection string).
+# PUBLIC_ACCESS_KEY is auto-generated (view it under Environment in the dashboard).
+services:
+  - type: web
+    name: tubefetch
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false # paste your Neon connection string (blueprint UI or dashboard → Environment)
+      - key: PUBLIC_ACCESS_KEY
+        generateValue: true # Render generates a secure random key
+      - key: ENABLE_PUBLIC_TUNNEL
+        value: "0" # the app has a real URL on Render — no tunnel needed
+      - key: NODE_ENV
+        value: production
