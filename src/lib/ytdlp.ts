@@ -185,7 +185,9 @@ function friendlyError(message: string): string {
   if (m.includes("sign in to confirm") || m.includes("not a bot") || m.includes("login_required")) {
     return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). TubeFetch has already retried with alternate player clients and proof-of-origin tokens; these challenges usually clear on their own within minutes, so try again shortly. If it persists for hours: redeploy in a different Render region (fresh egress IP), or see DEPLOYMENT.md §3 for last-resort options.";
   }
-  if (m.includes("video unavailable")) {
+  // YouTube phrases this both ways ("Video unavailable" / "This video is
+  // unavailable") — the old marker missed the second form entirely.
+  if (m.includes("video unavailable") || m.includes("video is unavailable")) {
     return "This video is unavailable (private, deleted, or region-blocked).";
   }
   if (m.includes("page needs to be reloaded") || m.includes("refresh the page")) {
@@ -293,6 +295,34 @@ export async function logYtdlpVersion(): Promise<void> {
   }
 }
 
+/**
+ * Raw diagnostic probe behind /api/debug: runs the same yt-dlp call the info
+ * step uses and returns the UNFILTERED verdict — raw error text, engine
+ * version, POT provider wiring, deployed commit — so "flagged IP vs age-gate
+ * vs stale deploy" can be answered from a browser without host-log spelunking.
+ */
+export async function probeYouTube(rawUrl: string): Promise<Record<string, unknown>> {
+  const id = extractVideoId(rawUrl);
+  const url = id ? `https://www.youtube.com/watch?v=${id}` : rawUrl;
+  const started = Date.now();
+  const ver = await runYtdlp(["--version"], { timeoutMs: 15_000 });
+  const { stdout, stderr, code } = await runYtdlp([...baseArgs(undefined), "-J", url], { timeoutMs: 90_000 });
+  const clean = code === 0 ? null : cleanError(stderr);
+  return {
+    ok: code === 0,
+    probedUrl: url,
+    exitCode: code,
+    elapsedMs: Date.now() - started,
+    ytDlpVersion: ver.code === 0 ? ver.stdout.trim() : null,
+    potProvider: potBaseUrl(),
+    renderCommit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? null,
+    friendly: clean ? friendlyError(clean) : null,
+    rawError: clean,
+    rawStderrTail: stderr.slice(-2500),
+    stdoutHead: code === 0 ? stdout.slice(0, 200) : null,
+  };
+}
+
 function cleanError(stderr: string): string {
   const lines = stderr
     .split("\n")
@@ -327,6 +357,9 @@ export async function fetchVideoInfo(rawUrl: string): Promise<VideoInfo> {
     if (!isRetryableBlock(stderr)) break; // non-block / account-gated errors won't improve on retry
   }
   if (code !== 0) {
+    // Log the RAW verdict — without this, info-stage failures are invisible
+    // in host logs (the "[ytdlp] job failed" line only covers download jobs).
+    console.error(`[ytdlp] info fetch failed for ${videoId}: ${cleanError(stderr)}`);
     throw new Error(friendlyError(cleanError(stderr)) || "Could not fetch video information.");
   }
   let data: Record<string, unknown>;
