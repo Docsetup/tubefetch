@@ -165,14 +165,12 @@ function baseArgs(clientChain?: string): string[] {
 
 function friendlyError(message: string): string {
   const m = message.toLowerCase();
-  if (m.includes("sign in to confirm") || m.includes("not a bot") || m.includes("login_required")) {
-    return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). TubeFetch has already retried with alternate player clients and proof-of-origin tokens; these challenges usually clear on their own within minutes, so try again shortly. If it persists for hours: redeploy in a different Render region (fresh egress IP), or see DEPLOYMENT.md §3 for last-resort options.";
-  }
-  if (m.includes("video unavailable")) {
-    return "This video is unavailable (private, deleted, or region-blocked).";
-  }
   // NOTE: match precise phrases only — naive substrings like "age" also match
   // words such as "page" or "storage" and produce misleading messages.
+  // IMPORTANT: account-gated videos ALSO say "Sign in to confirm your age",
+  // which CONTAINS the bot-check marker "sign in to confirm" — so these must
+  // be checked FIRST, or age-restricted videos get misreported as
+  // datacenter-IP bot checks (they fail on ANY server without cookies).
   if (
     m.includes("private video") ||
     m.includes("members-only") ||
@@ -182,7 +180,13 @@ function friendlyError(message: string): string {
     m.includes("confirm your age") ||
     m.includes("movie requires")
   ) {
-    return "This video requires a signed-in account (private, age-restricted, or members-only).";
+    return "This video requires a signed-in account (private, age-restricted, or members-only) — it will not download on any server without cookies. To verify the server itself works, try: https://www.youtube.com/watch?v=jNQXAC9IVRw";
+  }
+  if (m.includes("sign in to confirm") || m.includes("not a bot") || m.includes("login_required")) {
+    return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). TubeFetch has already retried with alternate player clients and proof-of-origin tokens; these challenges usually clear on their own within minutes, so try again shortly. If it persists for hours: redeploy in a different Render region (fresh egress IP), or see DEPLOYMENT.md §3 for last-resort options.";
+  }
+  if (m.includes("video unavailable")) {
+    return "This video is unavailable (private, deleted, or region-blocked).";
   }
   if (m.includes("page needs to be reloaded") || m.includes("refresh the page")) {
     return "YouTube returned a temporary error while preparing this video. Please try again in a minute.";
@@ -320,7 +324,7 @@ export async function fetchVideoInfo(rawUrl: string): Promise<VideoInfo> {
     if (attempt > 0) await sleep(3_000 * attempt);
     ({ stdout, stderr, code } = await runYtdlp([...baseArgs(infoChain[attempt]), "-J", url], { timeoutMs: 45_000 }));
     if (code === 0) break;
-    if (!RETRYABLE_BLOCK_RE.test(stderr)) break; // non-block errors won't improve on retry
+    if (!isRetryableBlock(stderr)) break; // non-block / account-gated errors won't improve on retry
   }
   if (code !== 0) {
     throw new Error(friendlyError(cleanError(stderr)) || "Could not fetch video information.");
@@ -457,6 +461,27 @@ export async function startDownloadJob(params: StartJobParams, info: VideoInfo):
 const CLIENT_FALLBACKS: (string | undefined)[] = [undefined, "android_vr", "tv", "web", "mweb"];
 const RETRYABLE_BLOCK_RE =
   /(HTTP Error 403|Forbidden|not a bot|sign in to confirm|login_required|no video formats|unavailable video formats|failed to extract any player response|page needs to be reloaded|requested format is not available|unable to download|timed out|connection reset)/i;
+
+/**
+ * True when retrying with another client/attempt could plausibly help.
+ * Account-gated videos (age-restricted/private/members-only) say "sign in to
+ * confirm your age", which matches the block regex — but no player client can
+ * fix them, so exclude them to avoid burning five pointless attempts.
+ */
+function isRetryableBlock(stderr: string): boolean {
+  const s = (stderr || "").toLowerCase();
+  if (
+    s.includes("confirm your age") ||
+    s.includes("age-restricted") ||
+    s.includes("age restricted") ||
+    s.includes("private video") ||
+    s.includes("members-only") ||
+    s.includes("members only")
+  ) {
+    return false;
+  }
+  return RETRYABLE_BLOCK_RE.test(stderr);
+}
 const JOB_DEADLINE_MS = 20 * 60 * 1000;
 
 function executeJob(job: DownloadJob, dir: string, attempt = 0): void {
@@ -519,7 +544,7 @@ function executeJob(job: DownloadJob, dir: string, attempt = 0): void {
     if (job.status === "error") return; // killed by deadline timer
     if (code !== 0) {
       const hasOperatorOverride = Boolean(process.env.YTDLP_PLAYER_CLIENTS);
-      const retryable = RETRYABLE_BLOCK_RE.test(stderrBuf);
+      const retryable = isRetryableBlock(stderrBuf);
       const deadlineOk = Date.now() < job.createdAt + JOB_DEADLINE_MS;
       if (!hasOperatorOverride && retryable && deadlineOk && attempt + 1 < CLIENT_FALLBACKS.length) {
         console.log(`[ytdlp] job ${job.id} attempt ${attempt} blocked; retrying with client "${CLIENT_FALLBACKS[attempt + 1] ?? "default"}"`);
