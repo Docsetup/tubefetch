@@ -33,3 +33,6 @@ yarn-error.log*
 
 # persistent access key (never commit)
 /.access-key
+
+# Python agent (remote download agent)
+__pycache__/

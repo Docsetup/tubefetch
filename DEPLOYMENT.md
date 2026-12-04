@@ -113,6 +113,45 @@ If challenges persist for *hours*, IP reputation is the remaining wall:
      *throwaway* logged-in account; set `YTDLP_COOKIES=/path/cookies.txt`
      (raw cookie text also works — useful on hosts without writable mounts)
 
+### 3.1 Remote download agent — guaranteed fix, free, no cookies/proxy
+
+If the host IP stays hard-flagged, let **your own machine do the downloading**:
+a tiny agent (`agent/remote-agent.py`) runs yt-dlp on your home connection
+(clean residential IP) and streams finished files to the hosted app. YouTube
+only ever sees *your* IP; the PaaS host just serves the UI and relays bytes.
+
+**On the machine that stays on (old laptop / Pi / NAS / your PC):**
+
+```bash
+pip3 install -U yt-dlp        # ffmpeg optional (needed for mp3 + merging)
+python3 agent/remote-agent.py --secret "a-long-random-string"
+```
+
+Expose it publicly — pick one (both free, no credit card):
+
+- **Tailscale Funnel** — stable URL. Install from https://tailscale.com,
+  sign in, then `tailscale funnel --bg 8200`.
+  Agent URL = `https://<machine>.<tailnet>.ts.net`
+- **Cloudflare quick tunnel** — no account at all:
+  `cloudflared tunnel --url http://127.0.0.1:8200`
+  (URL is random and changes every run — update the env var below each time)
+
+**On the hosted app (Render → Environment), then redeploy:**
+
+```
+YTDLP_REMOTE_URL=https://<your-agent-url>
+YTDLP_REMOTE_SECRET=a-long-random-string    # same value as --secret
+```
+
+Verify via `GET /api/debug?url=...` — it should report `"engine": "remote"`
+plus the agent's yt-dlp version. Unset both vars to return to the local engine.
+
+Notes: the agent must be running whenever you download (it's your machine —
+fine for personal use); large video files travel over your upload connection
+(audio is instant); the agent binds to 127.0.0.1, requires the shared secret,
+accepts YouTube URLs only, and whitelists its yt-dlp flags, so a leaked
+tunnel URL can't turn it into an open downloader.
+
 ### Why not Vercel / Netlify / Cloudflare Pages?
 
 Serverless platforms don't fit this app: downloads need long-lived spawned

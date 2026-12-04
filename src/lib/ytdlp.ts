@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { Readable } from "node:stream";
 import { db } from "@/db";
 import { downloads } from "@/db/schema";
 
@@ -124,6 +125,31 @@ function potBaseUrl(): string | null {
 }
 
 /**
+ * Remote-agent mode — the guaranteed fix for a hard-flagged host IP with no
+ * cookies and no paid proxy: a tiny yt-dlp agent (agent/remote-agent.py) runs
+ * on a machine with a clean IP (your home connection, exposed via a free
+ * Tailscale Funnel / Cloudflare tunnel). When YTDLP_REMOTE_URL +
+ * YTDLP_REMOTE_SECRET are set, info and downloads are delegated to it; this
+ * server keeps serving the UI and streaming the finished file to users.
+ * YouTube only ever sees the AGENT's IP. Unset both vars = local engine.
+ */
+function remoteCfg(): { url: string; secret: string } | null {
+  const url = process.env.YTDLP_REMOTE_URL?.trim();
+  if (!url) return null;
+  return { url: url.replace(/\/+$/, ""), secret: process.env.YTDLP_REMOTE_SECRET?.trim() ?? "" };
+}
+
+async function remoteFetch(
+  pathName: string,
+  init: RequestInit,
+  cfg: { url: string; secret: string }
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (cfg.secret) headers.set("X-Tubefetch-Secret", cfg.secret);
+  return fetch(`${cfg.url}${pathName}`, { ...init, headers });
+}
+
+/**
  * Player-client fallback chain, tried in order by yt-dlp when a specific
  * chain is requested. `undefined` = let yt-dlp use its own tuned defaults
  * (richest format lists on clean IPs).
@@ -183,7 +209,7 @@ function friendlyError(message: string): string {
     return "This video requires a signed-in account (private, age-restricted, or members-only) — it will not download on any server without cookies. To verify the server itself works, try: https://www.youtube.com/watch?v=jNQXAC9IVRw";
   }
   if (m.includes("sign in to confirm") || m.includes("not a bot") || m.includes("login_required")) {
-    return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). TubeFetch has already retried with alternate player clients and proof-of-origin tokens; these challenges usually clear on their own within minutes, so try again shortly. If it persists for hours: redeploy in a different Render region (fresh egress IP), or see DEPLOYMENT.md §3 for last-resort options.";
+    return "YouTube is currently challenging requests from this server's IP (bot check — common for datacenter hosts). TubeFetch has already retried with alternate player clients and proof-of-origin tokens; these challenges usually clear on their own within minutes, so try again shortly. If it persists for hours: redeploy in a different Render region (fresh egress IP), or — the guaranteed fix — run the free remote download agent on your own connection and set YTDLP_REMOTE_URL (DEPLOYMENT.md §3.1).";
   }
   // YouTube phrases this both ways ("Video unavailable" / "This video is
   // unavailable") — the old marker missed the second form entirely.
@@ -285,6 +311,23 @@ let versionLogged = false;
 export async function logYtdlpVersion(): Promise<void> {
   if (versionLogged) return;
   versionLogged = true;
+  const remote = remoteCfg();
+  if (remote) {
+    try {
+      const res = await remoteFetch("/health", { signal: AbortSignal.timeout(15_000) }, remote);
+      const j = (await res.json()) as { ok?: boolean; ytDlpVersion?: string; ffmpeg?: boolean; error?: string };
+      if (res.ok && j.ok) {
+        console.log(
+          `[ytdlp] engine: REMOTE agent at ${remote.url} (yt-dlp ${j.ytDlpVersion ?? "?"}, ffmpeg ${j.ffmpeg ? "yes" : "no"})`
+        );
+      } else {
+        console.error(`[ytdlp] remote agent at ${remote.url} configured but unhealthy: ${j.error ?? `HTTP ${res.status}`}`);
+      }
+    } catch (err) {
+      console.error(`[ytdlp] remote agent at ${remote.url} unreachable: ${err instanceof Error ? err.message : err}`);
+    }
+    return;
+  }
   try {
     const { stdout, code } = await runYtdlp(["--version"], { timeoutMs: 20_000 });
     console.log(
@@ -305,6 +348,48 @@ export async function probeYouTube(rawUrl: string): Promise<Record<string, unkno
   const id = extractVideoId(rawUrl);
   const url = id ? `https://www.youtube.com/watch?v=${id}` : rawUrl;
   const started = Date.now();
+
+  const remote = remoteCfg();
+  if (remote) {
+    let agent: Record<string, unknown>;
+    try {
+      const r = await remoteFetch("/health", { signal: AbortSignal.timeout(15_000) }, remote);
+      agent = (await r.json()) as Record<string, unknown>;
+    } catch (err) {
+      agent = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    let rawError: string | null = null;
+    if (agent.ok === true) {
+      try {
+        const res = await remoteFetch(
+          "/info",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+            signal: AbortSignal.timeout(120_000),
+          },
+          remote
+        );
+        const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (!res.ok || !body?.ok) rawError = body?.error || `remote agent responded HTTP ${res.status}`;
+      } catch (err) {
+        rawError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    return {
+      ok: rawError === null && agent.ok === true,
+      engine: "remote",
+      probedUrl: url,
+      elapsedMs: Date.now() - started,
+      agentUrl: remote.url,
+      agent,
+      renderCommit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? null,
+      friendly: rawError ? friendlyError(rawError) : null,
+      rawError,
+    };
+  }
+
   const ver = await runYtdlp(["--version"], { timeoutMs: 15_000 });
   const { stdout, stderr, code } = await runYtdlp([...baseArgs(undefined), "-J", url], { timeoutMs: 90_000 });
   const clean = code === 0 ? null : cleanError(stderr);
@@ -333,41 +418,8 @@ function cleanError(stderr: string): string {
   return chosen.replace(/^ERROR:\s*/, "").slice(0, 400);
 }
 
-export async function fetchVideoInfo(rawUrl: string): Promise<VideoInfo> {
-  const videoId = extractVideoId(rawUrl);
-  if (!videoId) {
-    throw new Error("That doesn't look like a YouTube link. Paste a valid YouTube URL.");
-  }
-  const cached = infoCache().get(videoId);
-  if (cached && Date.now() - cached.ts < INFO_TTL_MS) return cached.data;
-
-  const url = `https://www.youtube.com/watch?v=${videoId}`;
-  // Bot checks on datacenter IPs are often transient — retry with an alternate
-  // player client (same idea as executeJob's fallback chain) before giving up,
-  // so the UI doesn't die at the "fetching info" step. An operator-forced
-  // client chain disables rotation (single attempt, as configured).
-  const infoChain: (string | undefined)[] = process.env.YTDLP_PLAYER_CLIENTS ? [undefined] : [undefined, "android_vr"];
-  let stdout = "";
-  let stderr = "";
-  let code: number | null = null;
-  for (let attempt = 0; attempt < infoChain.length; attempt++) {
-    if (attempt > 0) await sleep(3_000 * attempt);
-    ({ stdout, stderr, code } = await runYtdlp([...baseArgs(infoChain[attempt]), "-J", url], { timeoutMs: 45_000 }));
-    if (code === 0) break;
-    if (!isRetryableBlock(stderr)) break; // non-block / account-gated errors won't improve on retry
-  }
-  if (code !== 0) {
-    // Log the RAW verdict — without this, info-stage failures are invisible
-    // in host logs (the "[ytdlp] job failed" line only covers download jobs).
-    console.error(`[ytdlp] info fetch failed for ${videoId}: ${cleanError(stderr)}`);
-    throw new Error(friendlyError(cleanError(stderr)) || "Could not fetch video information.");
-  }
-  let data: Record<string, unknown>;
-  try {
-    data = JSON.parse(stdout);
-  } catch {
-    throw new Error("Failed to parse video information.");
-  }
+/** Maps raw yt-dlp `-J` JSON into the app's VideoInfo shape (shared by local + remote modes). */
+function buildVideoInfo(videoId: string, url: string, data: Record<string, unknown>): VideoInfo {
   const formats = Array.isArray(data.formats) ? (data.formats as Record<string, unknown>[]) : [];
   const heights = Array.from(
     new Set(
@@ -379,7 +431,7 @@ export async function fetchVideoInfo(rawUrl: string): Promise<VideoInfo> {
     .sort((a, b) => b - a)
     .slice(0, 8);
 
-  const info: VideoInfo = {
+  return {
     videoId,
     title: String(data.title ?? "Untitled"),
     channel: data.uploader ? String(data.uploader) : data.channel ? String(data.channel) : null,
@@ -392,6 +444,75 @@ export async function fetchVideoInfo(rawUrl: string): Promise<VideoInfo> {
     heights,
     webpageUrl: url,
   };
+}
+
+export async function fetchVideoInfo(rawUrl: string): Promise<VideoInfo> {
+  const videoId = extractVideoId(rawUrl);
+  if (!videoId) {
+    throw new Error("That doesn't look like a YouTube link. Paste a valid YouTube URL.");
+  }
+  const cached = infoCache().get(videoId);
+  if (cached && Date.now() - cached.ts < INFO_TTL_MS) return cached.data;
+
+  const url = `https://www.youtube.com/watch?v=${videoId}`;
+  let data: Record<string, unknown>;
+  const remote = remoteCfg();
+  if (remote) {
+    // Remote-agent mode: the agent on the clean IP does the fetching — this
+    // host's IP reputation is irrelevant for info.
+    try {
+      const res = await remoteFetch(
+        "/info",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+          signal: AbortSignal.timeout(120_000),
+        },
+        remote
+      );
+      const body = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        json?: Record<string, unknown>;
+        error?: string;
+      } | null;
+      if (!res.ok || !body?.ok || !body.json) {
+        throw new Error(body?.error || `remote agent responded HTTP ${res.status}`);
+      }
+      data = body.json;
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      console.error(`[ytdlp] remote info fetch failed for ${videoId}: ${raw}`);
+      throw new Error(friendlyError(raw) || "Could not fetch video information.");
+    }
+  } else {
+    // Bot checks on datacenter IPs are often transient — retry with an alternate
+    // player client (same idea as executeJob's fallback chain) before giving up,
+    // so the UI doesn't die at the "fetching info" step. An operator-forced
+    // client chain disables rotation (single attempt, as configured).
+    const infoChain: (string | undefined)[] = process.env.YTDLP_PLAYER_CLIENTS ? [undefined] : [undefined, "android_vr"];
+    let stdout = "";
+    let stderr = "";
+    let code: number | null = null;
+    for (let attempt = 0; attempt < infoChain.length; attempt++) {
+      if (attempt > 0) await sleep(3_000 * attempt);
+      ({ stdout, stderr, code } = await runYtdlp([...baseArgs(infoChain[attempt]), "-J", url], { timeoutMs: 45_000 }));
+      if (code === 0) break;
+      if (!isRetryableBlock(stderr)) break; // non-block / account-gated errors won't improve on retry
+    }
+    if (code !== 0) {
+      // Log the RAW verdict — without this, info-stage failures are invisible
+      // in host logs (the "[ytdlp] job failed" line only covers download jobs).
+      console.error(`[ytdlp] info fetch failed for ${videoId}: ${cleanError(stderr)}`);
+      throw new Error(friendlyError(cleanError(stderr)) || "Could not fetch video information.");
+    }
+    try {
+      data = JSON.parse(stdout);
+    } catch {
+      throw new Error("Failed to parse video information.");
+    }
+  }
+  const info = buildVideoInfo(videoId, url, data);
   const cache = infoCache();
   cache.set(videoId, { data: info, ts: Date.now() });
   if (cache.size > 100) {
@@ -518,6 +639,11 @@ function isRetryableBlock(stderr: string): boolean {
 const JOB_DEADLINE_MS = 20 * 60 * 1000;
 
 function executeJob(job: DownloadJob, dir: string, attempt = 0): void {
+  const remote = remoteCfg();
+  if (remote) {
+    void executeRemoteJob(job, dir, remote);
+    return;
+  }
   const { args: formatArgs, format } = buildFormatArgs(job.kind, job.quality);
   job.format = format;
   const chain = CLIENT_FALLBACKS[attempt];
@@ -603,39 +729,122 @@ function executeJob(job: DownloadJob, dir: string, attempt = 0): void {
     }
     // Find the produced file in the job dir
     try {
-      const files = fs.readdirSync(dir).filter((f) => !f.endsWith(".part") && !f.endsWith(".ytdl"));
-      if (files.length === 0) throw new Error("No output file was produced.");
-      const filePath = path.join(dir, files[0]);
-      job.filePath = filePath;
-      job.fileSize = fs.statSync(filePath).size;
-      const actualExt = path.extname(filePath).replace(".", "").toLowerCase();
-      if (actualExt) job.format = actualExt;
-      job.progressPct = 100;
-      job.status = "ready";
-      job.finishedAt = Date.now();
-      void db
-        .insert(downloads)
-        .values({
-          videoId: job.videoId,
-          url: job.url,
-          title: job.title,
-          channel: job.channel,
-          thumbnail: job.thumbnail,
-          durationSec: job.durationSec,
-          kind: job.kind,
-          quality: job.quality,
-          format: job.format,
-          fileSizeBytes: job.fileSize,
-          status: "ready",
-        })
-        .then(() => {})
-        .catch((err) => console.error("Failed to record download history:", err));
+      markReady(job, dir);
     } catch (err) {
       job.status = "error";
       job.error = err instanceof Error ? err.message : "Failed to locate output file.";
       job.finishedAt = Date.now();
     }
   });
+}
+
+/** Marks a job ready from the file it produced in its dir (local + remote paths). */
+function markReady(job: DownloadJob, dir: string): void {
+  const files = fs.readdirSync(dir).filter((f) => !f.endsWith(".part") && !f.endsWith(".ytdl"));
+  if (files.length === 0) throw new Error("No output file was produced.");
+  const filePath = path.join(dir, files[0]);
+  job.filePath = filePath;
+  job.fileSize = fs.statSync(filePath).size;
+  const actualExt = path.extname(filePath).replace(".", "").toLowerCase();
+  if (actualExt) job.format = actualExt;
+  job.progressPct = 100;
+  job.status = "ready";
+  job.finishedAt = Date.now();
+  void db
+    .insert(downloads)
+    .values({
+      videoId: job.videoId,
+      url: job.url,
+      title: job.title,
+      channel: job.channel,
+      thumbnail: job.thumbnail,
+      durationSec: job.durationSec,
+      kind: job.kind,
+      quality: job.quality,
+      format: job.format,
+      fileSizeBytes: job.fileSize,
+      status: "ready",
+    })
+    .then(() => {})
+    .catch((err) => console.error("Failed to record download history:", err));
+}
+
+/**
+ * Remote-agent download: the agent (on the clean IP) runs yt-dlp and streams
+ * the finished file back; we pipe it straight to disk, so this host's RAM is
+ * untouched. "processing" = the agent is fetching/merging on its side;
+ * "downloading" = bytes flowing back (progress from Content-Length).
+ */
+async function executeRemoteJob(job: DownloadJob, dir: string, cfg: { url: string; secret: string }): Promise<void> {
+  const { args: formatArgs, format } = buildFormatArgs(job.kind, job.quality);
+  job.format = format;
+  job.status = "processing";
+  const ac = new AbortController();
+  const remainingMs = Math.max(job.createdAt + JOB_DEADLINE_MS - Date.now(), 60_000);
+  const killTimer = setTimeout(() => {
+    if (job.status !== "ready" && job.status !== "error") {
+      job.error = "Download timed out after 20 minutes.";
+      job.status = "error";
+      job.finishedAt = Date.now();
+      ac.abort();
+    }
+  }, remainingMs);
+  try {
+    const res = await remoteFetch(
+      "/download",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: job.url, args: formatArgs }),
+        signal: ac.signal,
+      },
+      cfg
+    );
+    if (!res.ok || !res.body) {
+      let msg = `remote agent responded HTTP ${res.status}`;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j.error) msg = j.error;
+      } catch {
+        /* not JSON */
+      }
+      throw new Error(msg);
+    }
+    const cd = res.headers.get("content-disposition") ?? "";
+    const nameMatch = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+    const ext = (nameMatch ? path.extname(nameMatch[1]) : "") || ".bin";
+    const outPath = path.join(dir, `${job.videoId}${ext}`);
+    const total = Number(res.headers.get("content-length")) || null;
+    const ws = fs.createWriteStream(outPath);
+    let received = 0;
+    job.status = "downloading";
+    for await (const chunk of Readable.fromWeb(res.body as unknown as import("node:stream/web").ReadableStream)) {
+      received += (chunk as Buffer).length;
+      if (total) job.progressPct = Math.min(99, Math.max(1, Math.round((received / total) * 100)));
+      if (!ws.write(chunk)) await new Promise<void>((resolve) => ws.once("drain", () => resolve()));
+    }
+    await new Promise<void>((resolve, reject) => {
+      ws.on("error", reject);
+      ws.on("finish", () => resolve());
+      ws.end();
+    });
+    markReady(job, dir);
+  } catch (err) {
+    // (cast: the deadline timer can flip status inside its own closure)
+    if ((job.status as JobStatus) === "error") return; // deadline timer already reported
+    const raw = err instanceof Error ? err.message : String(err);
+    console.error(`[ytdlp] remote job ${job.id} failed: ${raw}`);
+    job.status = "error";
+    job.error = /unauthorized|HTTP 401|forbidden/i.test(raw)
+      ? "The remote agent rejected TubeFetch's secret — make sure YTDLP_REMOTE_SECRET on this server matches the agent's --secret."
+      : /fetch failed|ECONNREFUSED|ENOTFOUND|aborted|timed out|network/i.test(raw)
+        ? `Could not reach the remote agent at ${cfg.url}. Is the agent running and its tunnel up?`
+        : friendlyError(raw);
+    job.finishedAt = Date.now();
+    void fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  } finally {
+    clearTimeout(killTimer);
+  }
 }
 
 export function getJob(id: string): DownloadJob | undefined {
